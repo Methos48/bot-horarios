@@ -58,6 +58,11 @@ MA_FECHAS_CONOCIDAS = {}
 # una vez salida_low y salida_ronda. Después, cada servicio solo se dispara
 # cuando cambia la(s) lista(s) que realmente administra.
 SALIDAS_WEB_INICIALES_ENVIADAS = False
+# Coordina las primeras lecturas para publicar una ronda con ambas tablas.
+PRIMERA_LECTURA_WEB = asyncio.Event()
+PRIMERA_LECTURA_EPICA = asyncio.Event()
+WEB_INICIAL_VALIDA = False
+RONDA_LOCK = asyncio.Lock()
 
 # --- MEMORIA EXCLUSIVA PARA salida_horario ---
 # Se mantiene solamente la información vigente de los 11 raids fijos y de
@@ -336,6 +341,11 @@ def ordenar_y_priorizar(lista_jefes):
 # 🚀 DISPARADORES INDEPENDIENTES: SALIDA RONDA Y SALIDA LOW
 # ==============================================================================
 async def disparar_salida_ronda_si_cambio(bot_instance):
+    async with RONDA_LOCK:
+        await _actualizar_salida_ronda(bot_instance)
+
+
+async def _actualizar_salida_ronda(bot_instance):
     logger.info("🚀 [Web/Manual] Actualizando salida_ronda...")
     try:
         mapa_vivos_web = {}
@@ -669,7 +679,7 @@ async def on_ready():
     logger.info("🚀 PUBLICAR_RAIDS/PUBLICAR_RAIDS_ANTES configurados a 30 segundos.")
 
     bot.loop.create_task(
-        salida_raid_salio.servicio_publicar_raids_salio(
+        salida_raid_salio.iniciar_monitoreo_permanente_salio(
             bot,
             ruta_json=ARCHIVO_JSON,
             json_lock=json_lock,
@@ -687,7 +697,7 @@ async def on_ready():
 @tasks.loop(seconds=30)
 async def auto_monitor_web():
     """Monitorea exclusivamente los raids normales 60+ y 60-."""
-    global SALIDAS_WEB_INICIALES_ENVIADAS
+    global SALIDAS_WEB_INICIALES_ENVIADAS, WEB_INICIAL_VALIDA
     try:
         t1_crudo, t2_crudo = entrada_pagina.obtener_datos_web()
         t1 = aplicar_offset_web(t1_crudo, HORA_OFFSET_WEB)
@@ -738,13 +748,18 @@ async def auto_monitor_web():
             MEMORIA_JEFES["raid_60_menos"] = nuevos_r60_menos
             guardar_memoria_a_json_completa()
 
+        if not PRIMERA_LECTURA_WEB.is_set():
+            WEB_INICIAL_VALIDA = True
+            PRIMERA_LECTURA_WEB.set()
+
         # Primera data válida de entrada_pagina.py después del arranque:
         # se imprimen las dos tablas una vez, aunque el JSON ya tuviera los mismos datos.
         if not SALIDAS_WEB_INICIALES_ENVIADAS:
+            await PRIMERA_LECTURA_EPICA.wait()
+            SALIDAS_WEB_INICIALES_ENVIADAS = True
             logger.info("🟢 Primera data web recibida: enviando salida_ronda y salida_low.")
             await disparar_salida_ronda_si_cambio(bot)
             await disparar_salida_low_si_cambio(bot)
-            SALIDAS_WEB_INICIALES_ENVIADAS = True
             return
 
         # Después de la primera publicación, cada salida responde únicamente
@@ -757,6 +772,8 @@ async def auto_monitor_web():
 
     except Exception as e:
         logger.error(f"Error en monitoreo web de raids normales: {e}")
+    finally:
+        PRIMERA_LECTURA_WEB.set()
 
 
 @auto_monitor_web.before_loop
@@ -767,6 +784,7 @@ async def before_auto_monitor():
 @tasks.loop(seconds=5)
 async def auto_monitor_epic():
     """Monitorea exclusivamente los estados de los Epic Bosses cada 5 segundos."""
+    primera_lectura = not PRIMERA_LECTURA_EPICA.is_set()
     try:
         t_epic_crudo = entrada_pagina.obtener_datos_especiales_web()
         t_epic = limpiar_duplicados_por_nombre(t_epic_crudo)
@@ -782,10 +800,18 @@ async def auto_monitor_epic():
             MEMORIA_JEFES["vivo_o_muerto"] = t_epic
             guardar_memoria_a_json_completa()
 
+        if primera_lectura:
+            PRIMERA_LECTURA_EPICA.set()
+            await PRIMERA_LECTURA_WEB.wait()
+            if WEB_INICIAL_VALIDA:
+                return
+
         await disparar_salida_ronda_si_cambio(bot)
 
     except Exception as e:
         logger.error(f"Error en monitoreo web de Epic Bosses: {e}")
+    finally:
+        PRIMERA_LECTURA_EPICA.set()
 
 
 @auto_monitor_epic.before_loop

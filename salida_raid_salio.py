@@ -3,7 +3,7 @@
 # Pon "si" para publicar en ese servidor o "no" para desactivarlo.
 # ============================================================
 PUBLICAR_SERVIDOR_1 = "si"
-PUBLICAR_SERVIDOR_2 = "si"
+PUBLICAR_SERVIDOR_2 = "no"
 PUBLICAR_SERVIDOR_3 = "si"
 
 import os
@@ -338,15 +338,18 @@ async def publicar(bot, nombre, sufijo, hora=None, clave=None):
             img = Image.open(ruta).convert("RGBA")
             estampar(img, hora.strftime("%H:%M"))
 
-        if principal:
-            await enviar_a_canal(principal, ruta, f"{nombre}{sufijo}.png", img)
+        canales = []
+        for destino in (principal, clan, *secundarios):
+            if destino and destino.id not in {c.id for c in canales}:
+                canales.append(destino)
 
-        if clan and clan != principal:
-            await enviar_a_canal(clan, ruta, f"{nombre}{sufijo}.png", img)
-
-        for canal_secundario in secundarios:
-            if canal_secundario != principal and canal_secundario != clan:
-                await enviar_a_canal(canal_secundario, ruta, f"{nombre}{sufijo}.png", img)
+        for destino in canales:
+            clave_canal = (clave, destino.id)
+            if clave and clave_canal in MEMORIA_DUPLICADOS:
+                continue
+            await enviar_a_canal(destino, ruta, f"{nombre}{sufijo}.png", img)
+            if clave:
+                MEMORIA_DUPLICADOS.add(clave_canal)
 
     finally:
         if img is not None:
@@ -440,13 +443,19 @@ async def procesar_especial_vivo_muerto(
 
     poner_hora = (nombre in {"valakas", "antharas"} and sufijo == "4") or (nombre == "baium" and sufijo == "1")
 
-    if await publicar(
-        bot_instance,
-        nombre,
-        sufijo,
-        ahora if poner_hora else None,
-        clave,
-    ):
+    try:
+        publicado = await publicar(
+            bot_instance,
+            nombre,
+            sufijo,
+            ahora if poner_hora else None,
+            clave,
+        )
+    except Exception:
+        ESTADO_ANTERIOR_VIVO_MUERTO[nombre] = anterior
+        raise
+
+    if publicado:
         MEMORIA_SALIDA_ESPECIALES[nombre] = ahora
 
         logger.info(

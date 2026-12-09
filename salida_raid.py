@@ -3,7 +3,7 @@
 # Pon "si" para publicar en ese servidor o "no" para desactivarlo.
 # ============================================================
 PUBLICAR_SERVIDOR_1 = "si"
-PUBLICAR_SERVIDOR_2 = "si"
+PUBLICAR_SERVIDOR_2 = "no"
 PUBLICAR_SERVIDOR_3 = "si"
 
 import os
@@ -300,7 +300,11 @@ async def procesar_un_raid_publicar(canales, item, lista, ahora):
         img = Image.open(ruta).convert("RGBA")
         try:
             estampar_hora(img, impresa.strftime("%H:%M"))
-            await enviar_imagen_canales(canales, img, f"{nombre}.png")
+            for canal in canales:
+                clave_canal = (clave, canal.id)
+                if clave_canal not in MEMORIA_PUBLICAR_RAIDS:
+                    await enviar_imagen_canales([canal], img, f"{nombre}.png")
+                    MEMORIA_PUBLICAR_RAIDS.add(clave_canal)
         finally:
             img.close()
 
@@ -381,7 +385,11 @@ async def procesar_un_raid_publicar_antes(canales_enviar, canal_clan, item, list
         if not canales:
             return
 
-        await enviar_archivo_canales(canales, ruta, f"{nombre}{sufijo}.png")
+        for canal in canales:
+            clave_canal = (clave, canal.id)
+            if clave_canal not in MEMORIA_PUBLICAR_RAIDS_ANTES:
+                await enviar_archivo_canales([canal], ruta, f"{nombre}{sufijo}.png")
+                MEMORIA_PUBLICAR_RAIDS_ANTES.add(clave_canal)
         MEMORIA_PUBLICAR_RAIDS_ANTES.add(clave)
         logger.info("[PUBLICAR_RAIDS_ANTES] %s publicado en %d canal(es)", nombre, len(canales))
         break

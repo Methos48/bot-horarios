@@ -3,7 +3,7 @@
 # Pon "si" para publicar en ese servidor o "no" para desactivarlo.
 # ============================================================
 PUBLICAR_SERVIDOR_1 = "si"
-PUBLICAR_SERVIDOR_2 = "si"
+PUBLICAR_SERVIDOR_2 = "no"
 PUBLICAR_SERVIDOR_3 = "si"
 
 import logging
