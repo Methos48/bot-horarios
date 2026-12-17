@@ -8,6 +8,8 @@ RUN apt-get update && apt-get install -y \
 
 # Configurar el directorio de trabajo
 WORKDIR /app
+# En Railway, montar un volumen y configurar BOT_DATA_DIR con su ruta
+# conserva horarios y anuncios enviados entre reinicios/despliegues.
 
 # Copiar e instalar las dependencias de Python
 COPY requirements.txt .

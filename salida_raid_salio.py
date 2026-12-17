@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 import discord
 from PIL import Image
 import config
+from persistencia import registro_anuncios
 
 logger = logging.getLogger("SalidaRaid")
 ZONA_ARGENTINA = ZoneInfo(getattr(config, "TZ", "America/Argentina/Buenos_Aires"))
@@ -195,6 +196,8 @@ def obtener_datetime(item):
     dt = item.get("datetime")
 
     if isinstance(dt, datetime):
+        if dt.year in (1, 9999):
+            return None
         if dt.tzinfo is None:
             return dt.replace(tzinfo=ZONA_ARGENTINA)
         return dt.astimezone(ZONA_ARGENTINA)
@@ -204,6 +207,8 @@ def obtener_datetime(item):
     if iso:
         try:
             dt = datetime.fromisoformat(iso)
+            if dt.year in (1, 9999):
+                return None
 
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=ZONA_ARGENTINA)
@@ -278,9 +283,15 @@ def reset_memorias(ahora):
     dia = ahora.strftime("%Y-%m-%d")
 
     if ahora.hour >= 4 and ULTIMO_RESET_DIA != dia:
-        MEMORIA_DUPLICADOS.clear()
-        MEMORIA_SALIDA_ESPECIALES.clear()
-        ESTADO_ANTERIOR_VIVO_MUERTO.clear()
+        limite = (ahora - timedelta(days=1)).strftime("%Y-%m-%d")
+        antiguas = {
+            clave for clave in MEMORIA_DUPLICADOS
+            if (clave[0] if isinstance(clave, tuple) else clave).split("|")[1][:10] < limite
+        }
+        MEMORIA_DUPLICADOS.difference_update(antiguas)
+        for nombre, inicio in list(MEMORIA_SALIDA_ESPECIALES.items()):
+            if ahora - inicio > timedelta(days=1):
+                del MEMORIA_SALIDA_ESPECIALES[nombre]
 
         ULTIMO_RESET_DIA = dia
 
@@ -302,9 +313,11 @@ async def enviar_a_canal(canal_obj, ruta, nombre_archivo, img=None):
 
 
 async def publicar(bot, nombre, sufijo, hora=None, clave=None):
-    if clave and clave in MEMORIA_DUPLICADOS:
-        return False
+    async with registro_anuncios.lock:
+        return await _publicar(bot, nombre, sufijo, hora, clave)
 
+
+async def _publicar(bot, nombre, sufijo, hora=None, clave=None):
     nombre = normalizar(nombre)
     ruta = plantilla(nombre, sufijo)
 
@@ -330,7 +343,19 @@ async def publicar(bot, nombre, sufijo, hora=None, clave=None):
             secundarios.append(canal_secundario)
 
     if not principal and not clan and not secundarios:
+        logger.warning("No hay canales disponibles para publicar SALIO de %s.", nombre)
         return False
+
+    canales = []
+    for destino in (principal, clan, *secundarios):
+        if destino and destino.id not in {c.id for c in canales}:
+            canales.append(destino)
+    if clave and all(
+        (clave, c.id) in MEMORIA_DUPLICADOS or registro_anuncios.enviado("salio", clave, c.id)
+        for c in canales
+    ):
+        MEMORIA_DUPLICADOS.add(clave)
+        return True
 
     img = None
     try:
@@ -338,19 +363,26 @@ async def publicar(bot, nombre, sufijo, hora=None, clave=None):
             img = Image.open(ruta).convert("RGBA")
             estampar(img, hora.strftime("%H:%M"))
 
-        canales = []
-        for destino in (principal, clan, *secundarios):
-            if destino and destino.id not in {c.id for c in canales}:
-                canales.append(destino)
-
+        errores = []
         for destino in canales:
             clave_canal = (clave, destino.id)
-            if clave and clave_canal in MEMORIA_DUPLICADOS:
+            if clave and (
+                clave_canal in MEMORIA_DUPLICADOS
+                or registro_anuncios.enviado("salio", clave, destino.id)
+            ):
                 continue
-            await enviar_a_canal(destino, ruta, f"{nombre}{sufijo}.png", img)
+            try:
+                await enviar_a_canal(destino, ruta, f"{nombre}{sufijo}.png", img)
+            except (discord.HTTPException, OSError) as error:
+                logger.exception("No se pudo publicar SALIO de %s en el canal %s.", nombre, destino.id)
+                errores.append(error)
+                continue
             if clave:
                 MEMORIA_DUPLICADOS.add(clave_canal)
+                registro_anuncios.registrar("salio", clave, destino.id)
 
+        if errores:
+            raise errores[0]
     finally:
         if img is not None:
             img.close()
@@ -463,6 +495,8 @@ async def procesar_especial_vivo_muerto(
             nombre,
             ahora.strftime("%d-%m-%Y %H:%M"),
         )
+    elif clave not in MEMORIA_DUPLICADOS:
+        ESTADO_ANTERIOR_VIVO_MUERTO[nombre] = anterior
 
 
 async def procesar_segundo_mensaje_especial(
@@ -530,17 +564,12 @@ async def procesar_por_hora(
     if not programado:
         return
 
-    # Nunca publicamos raids de otra fecha.
-    if programado.date() != ahora.date():
-        return
-
     diferencia = (ahora - programado).total_seconds()
 
     if diferencia < 0 or diferencia > 300:
         return
 
-    fecha = programado.strftime("%Y-%m-%d")
-    clave = f"{nombre}|{fecha}|salio"
+    clave = f"{nombre}|{programado.isoformat()}|salio"
 
     # Los raids normales usan plantilla 2.
     sufijo = "2"
@@ -572,6 +601,7 @@ async def servicio_publicar_raids_salio(
 
     while not bot_instance.is_closed():
         try:
+            await bot_instance.wait_until_ready()
             ahora = datetime.now(ZONA_ARGENTINA)
             reset_memorias(ahora)
 
@@ -640,4 +670,9 @@ async def iniciar_monitoreo_permanente_salio(bot_instance, ruta_json="jefes_acti
         
     _MONITOREO_SALIO_INICIADO = True
     logger.info("Iniciando PUBLICAR_RAIDS_SALIO por única vez.")
-    asyncio.create_task(servicio_publicar_raids_salio(bot_instance, ruta_json, json_lock))
+    try:
+        await servicio_publicar_raids_salio(
+            bot_instance, ruta_json, json_lock if json_lock is not None else asyncio.Lock(),
+        )
+    finally:
+        _MONITOREO_SALIO_INICIADO = False

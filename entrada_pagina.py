@@ -20,7 +20,7 @@ INTERVALO_ESPECIALES = 5
 TIMEOUT_HTTP = 15
 
 # Inicializar el cliente con el nuevo SDK de google-genai para imágenes
-client = genai.Client(api_key=getattr(config, "GEMINI_API_KEY", os.getenv("GEMINI_API_KEY")))
+client = None
 
 # Diccionario de normalización de nombres de Raid Bosses y Epic Bosses
 MAPEO_NOMBRES = {
@@ -77,8 +77,53 @@ MAPEO_NOMBRES = {
     "zaken": "Zaken",
     "core": "Core",
     "orfen": "Orfen",
-    "queen ant": "Queen Ant"
+    "queen ant": "Queen Ant",
+    "zariche": "Zariche",
 }
+
+NOMBRES_EPICOS = {
+    nombre: MAPEO_NOMBRES[nombre] for nombre in (
+        "antharas", "fafureon", "freya", "frintezza", "valakas",
+        "baium", "zaken", "core", "orfen", "queen ant", "zariche",
+    )
+}
+
+
+def _extraer_epicos(soup):
+    bosses = {}
+    patrones = {
+        nombre: re.compile(rf"(?<!\w){re.escape(nombre)}(?!\w)", re.IGNORECASE)
+        for nombre in NOMBRES_EPICOS
+    }
+    for nodo in soup.find_all(string=True):
+        if nodo.parent.name in {"script", "style"}:
+            continue
+        texto_nombre = " ".join(str(nodo).strip().lower().split())
+        encontrados = [nombre for nombre in NOMBRES_EPICOS if nombre == texto_nombre]
+        if len(encontrados) != 1:
+            continue
+        nombre = encontrados[0]
+        for contenedor in nodo.parents:
+            texto = contenedor.get_text(separator=" ", strip=True)
+            nombres_bloque = [n for n, patron in patrones.items() if patron.search(texto)]
+            if len(nombres_bloque) != 1:
+                break
+            estados = set(re.findall(r"\b(VIVO|ALIVE|MUERTO|DEAD)\b", texto.upper()))
+            vivo = bool(estados & {"VIVO", "ALIVE"})
+            muerto = bool(estados & {"MUERTO", "DEAD"})
+            if vivo == muerto:
+                continue
+            nivel = re.search(r"\bLV\s*(\d+)", texto, re.IGNORECASE)
+            bosses[nombre] = {
+                "nombre": NOMBRES_EPICOS[nombre],
+                "nivel": nivel.group(1) if nivel else "-",
+                "estado": "VIVO" if vivo else "MUERTO",
+                "tiempo_str": "-",
+            }
+            break
+    if not bosses:
+        logger.warning("No se encontraron Epic Bosses con un estado explicito en el HTML.")
+    return sorted(bosses.values(), key=lambda x: (x["estado"] != "VIVO", x["nombre"]))
 
 
 def limpiar_nombre_jefe(nombre_original):
@@ -180,47 +225,7 @@ def obtener_datos_epic_web():
             return []
         
         soup = BeautifulSoup(response.text, 'html.parser')
-        epic_bosses = []
-
-        contenedores_epic = soup.find_all(lambda tag: tag.name in ['div', 'li', 'article'] and any('epic' in c.lower() for c in tag.get('class', [])))
-        
-        if not contenedores_epic:
-            for el in soup.find_all(text=True):
-                texto = el.strip()
-                if texto.lower() in ["antharas", "fafureon", "freya", "frintezza", "valakas", "baium", "zaken", "core", "orfen", "queen ant"]:
-                    padre = el.find_parent(['div', 'tr', 'li', 'section'])
-                    if padre:
-                        estado_texto = padre.get_text(separator=' ', strip=True).upper()
-                        estado = "VIVO" if "VIVO" in estado_texto or "ALIVE" in estado_texto else "MUERTO"
-                        nivel_match = re.search(r'LV\s*(\d+)', estado_texto, re.IGNORECASE)
-                        nivel = nivel_match.group(1) if nivel_match else "-"
-                        
-                        nombre_limpio = limpiar_nombre_jefe(texto)
-                        if not any(b["nombre"] == nombre_limpio for b in epic_bosses):
-                            epic_bosses.append({
-                                "nombre": nombre_limpio,
-                                "nivel": nivel,
-                                "estado": estado,
-                                "tiempo_str": "-"
-                            })
-        else:
-            for contenedor in contenedores_epic:
-                texto_bloque = contenedor.get_text(separator=' ', strip=True)
-                for clave, nombre_formateado in MAPEO_NOMBRES.items():
-                    if clave in texto_bloque.lower():
-                        estado = "VIVO" if "VIVO" in texto_bloque.upper() or "ALIVE" in texto_bloque.upper() else "MUERTO"
-                        nivel_match = re.search(r'LV\s*(\d+)', texto_bloque, re.IGNORECASE)
-                        nivel = nivel_match.group(1) if nivel_match else "-"
-                        
-                        if not any(b["nombre"] == nombre_formateado for b in epic_bosses):
-                            epic_bosses.append({
-                                "nombre": nombre_formateado,
-                                "nivel": nivel,
-                                "estado": estado,
-                                "tiempo_str": "-"
-                            })
-
-        epic_bosses_ordenados = sorted(epic_bosses, key=lambda x: (x["estado"] != "VIVO", x["nombre"]))
+        epic_bosses_ordenados = _extraer_epicos(soup)
         logger.info(f"Epic Bosses procesados con éxito. Total: {len(epic_bosses_ordenados)} jefes")
         return epic_bosses_ordenados
 
@@ -288,11 +293,15 @@ async def procesar_mensaje_imagen(message):
     return horarios_procesados
 
 def _procesar_imagen_jefes_bytes(imagen_bytes):
-    if not config.GEMINI_API_KEY:
+    global client
+    api_key = getattr(config, "GEMINI_API_KEY", None) or os.getenv("GEMINI_API_KEY")
+    if not api_key:
         logger.error("No se encontró GEMINI_API_KEY en config.py para procesar la imagen.")
         return []
 
     try:
+        if client is None:
+            client = genai.Client(api_key=api_key)
         logger.info("🤖 Enviando imagen de horarios a Gemini para extracción visual (OCR)...")
         
         prompt = (

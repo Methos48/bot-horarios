@@ -160,8 +160,7 @@ async def _procesar_una_imagen_individual(attachment, ext):
     if not registros_imagen and OCR_LOCAL_DISPONIBLE:
         try:
             logger.info(f"🔄 [Capa 2] Activando Respaldo Heurístico por Regex en {filename}...")
-            img_pil = Image.open(io.BytesIO(imagen_bytes))
-            texto_crudo_tesseract = pytesseract.image_to_string(img_pil)
+            texto_crudo_tesseract = await asyncio.to_thread(_texto_tesseract, imagen_bytes)
             registros_imagen = _procesar_capa_2_emergencia(texto_crudo_tesseract)
         except Exception as e_reg:
             logger.warning(f"⚠️ Capa 2 falló (Regex) en {filename}: {e_reg}")
@@ -215,13 +214,17 @@ def _preprocesar_imagen(imagen_bytes):
 
 def _procesar_con_tesseract_local(imagen_bytes):
     try:
-        imagen = Image.open(io.BytesIO(imagen_bytes))
         config_tesseract = r'--oem 3 --psm 6'
-        texto_extraido = pytesseract.image_to_string(imagen, config=config_tesseract)
+        texto_extraido = _texto_tesseract(imagen_bytes, config_tesseract)
         return _parsear_texto_crudo(texto_extraido)
     except Exception as e:
         logger.warning(f"⚠️ Excepción en motor Tesseract: {e}")
         return []
+
+
+def _texto_tesseract(imagen_bytes, configuracion=""):
+    with Image.open(io.BytesIO(imagen_bytes)) as imagen:
+        return pytesseract.image_to_string(imagen, config=configuracion, timeout=30)
 
 
 def _procesar_capa_2_emergencia(texto_crudo):
@@ -295,10 +298,13 @@ def _normalizar_registro(nombre_crudo, resto, zona_actual):
     ahora_local = datetime.now(zona_actual)
     año_actual = ahora_local.year
 
-    match_fecha = re.search(r'(\d{1,2})/(\d{1,2})', resto)
+    match_fecha = re.search(r'(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2})(?!\d))?', resto)
 
     # Eliminar la fecha del resto antes de extraer las horas
-    resto_sin_fecha = re.sub(r'\d{1,2}/\d{1,2}', '', resto)
+    resto_sin_fecha = (
+        resto[:match_fecha.start()] + resto[match_fecha.end():]
+        if match_fecha else resto
+    )
     todas_las_horas = re.findall(r'(\d{1,2})(?::(\d{2}))?', resto_sin_fecha)
 
     hora_str = "00:00"
@@ -314,20 +320,24 @@ def _normalizar_registro(nombre_crudo, resto, zona_actual):
     if match_fecha:
         dia = int(match_fecha.group(1))
         mes = int(match_fecha.group(2))
+        anio = match_fecha.group(3)
+        if anio:
+            año_actual = int(anio) if len(anio) == 4 else 2000 + int(anio)
         fecha_str = f"{dia:02d}/{mes:02d}/{año_actual}"
         tiempo_str_estandar = f"{fecha_str} {hora_str}"
         try:
             dt = datetime.strptime(tiempo_str_estandar, "%d/%m/%Y %H:%M").replace(tzinfo=zona_actual)
         except ValueError:
-            dt = datetime.max.replace(tzinfo=zona_actual)
+            logger.warning("Fecha/hora invalida en imagen para %s: %s", nombre_limpio, resto)
+            return None
     elif tiene_tiempo and not es_vivo:
         try:
             h, m = map(int, hora_str.split(':'))
             dt = datetime(ahora_local.year, ahora_local.month, ahora_local.day, h, m, tzinfo=zona_actual)
             tiempo_str_estandar = dt.strftime("%d/%m/%Y %H:%M")
         except ValueError:
-            dt = datetime.max.replace(tzinfo=zona_actual)
-            tiempo_str_estandar = "-"
+            logger.warning("Hora invalida en imagen para %s: %s", nombre_limpio, resto)
+            return None
     else:
         dt = datetime.max.replace(tzinfo=zona_actual)
         tiempo_str_estandar = "-"
@@ -369,18 +379,18 @@ def _parsear_texto_crudo(texto_crudo):
                     nombre_coincidente = linea
                     break
 
-            if nombre_coincidente and idx + 1 < len(lineas):
-                resto = lineas[idx + 1]
-                reg = _normalizar_registro(nombre_coincidente, resto, zona_actual)
-                if reg:
-                    registros.append(reg)
-                idx += 2
-            elif "|" in linea:
+            if "|" in linea:
                 partes = linea.split("|", 1)
                 reg = _normalizar_registro(partes[0].strip(), partes[1].strip(), zona_actual)
                 if reg:
                     registros.append(reg)
                 idx += 1
+            elif nombre_coincidente and idx + 1 < len(lineas):
+                resto = lineas[idx + 1]
+                reg = _normalizar_registro(nombre_coincidente, resto, zona_actual)
+                if reg:
+                    registros.append(reg)
+                idx += 2
             else:
                 idx += 1
 

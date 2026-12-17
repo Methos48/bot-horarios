@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 import discord
 from PIL import Image
+from persistencia import guardar_json_atomico
 
 logger = logging.getLogger("SalidaBot")
 
@@ -222,10 +223,7 @@ def _cargar_estado(ruta):
 
 
 def _guardar_estado(ruta, estado):
-    temporal = ruta.with_name(ruta.name + ".tmp")
-    with temporal.open("w", encoding="utf-8") as archivo:
-        json.dump(estado, archivo, ensure_ascii=False, indent=2)
-    os.replace(temporal, ruta)
+    guardar_json_atomico(ruta, estado)
 
 
 class MonitorSalidaBot:
@@ -402,6 +400,7 @@ async def iniciar_monitoreo_salida_bot(bot, ruta_json, json_lock):
     error_ciclo = False
     while not bot.is_closed():
         try:
+            await bot.wait_until_ready()
             await monitor.procesar(datetime.now(ZONA_ARGENTINA))
             if error_ciclo:
                 logger.info("Monitoreo de salida_bot recuperado.")

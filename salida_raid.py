@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import discord
 from PIL import Image
 import config
+from persistencia import registro_anuncios
 
 logger = logging.getLogger("SalidaRaid")
 ZONA_ARGENTINA = ZoneInfo(getattr(config, "TZ", "America/Argentina/Buenos_Aires"))
@@ -91,6 +92,8 @@ def obtener_datetime(item):
     """
     dt = item.get("datetime")
     if isinstance(dt, datetime):
+        if dt.year in (1, 9999):
+            return None
         if dt.tzinfo is None:
             return dt.replace(tzinfo=ZONA_ARGENTINA)
         return dt.astimezone(ZONA_ARGENTINA)
@@ -99,6 +102,8 @@ def obtener_datetime(item):
     if iso:
         try:
             dt = datetime.fromisoformat(iso)
+            if dt.year in (1, 9999):
+                return None
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=ZONA_ARGENTINA)
             return dt.astimezone(ZONA_ARGENTINA)
@@ -140,8 +145,13 @@ def reset_memorias(ahora):
     global ULTIMO_RESET_DIA
     dia = ahora.strftime("%Y-%m-%d")
     if ahora.hour >= 4 and ULTIMO_RESET_DIA != dia:
-        MEMORIA_PUBLICAR_RAIDS.clear()
-        MEMORIA_PUBLICAR_RAIDS_ANTES.clear()
+        limite = (ahora - timedelta(days=1)).strftime("%Y-%m-%d")
+        for memoria in (MEMORIA_PUBLICAR_RAIDS, MEMORIA_PUBLICAR_RAIDS_ANTES):
+            antiguas = {
+                clave for clave in memoria
+                if (clave[0] if isinstance(clave, tuple) else clave).split("|")[1][:10] < limite
+            }
+            memoria.difference_update(antiguas)
         ULTIMO_RESET_DIA = dia
         logger.info("Memorias de salida_raid limpiadas a las 04:00 Argentina.")
 
@@ -255,6 +265,12 @@ async def enviar_imagen_canales(canales, img, nombre_archivo):
             buf.close()
 
 async def procesar_un_raid_publicar(canales, item, lista, ahora):
+    async with registro_anuncios.lock:
+        await _procesar_un_raid_publicar(canales, item, lista, ahora)
+
+
+async def _procesar_un_raid_publicar(canales, item, lista, ahora):
+    canales = list({c.id: c for c in canales}.values())
     nombre = identificar_nombre_real(item)
     if not nombre or not filtro_ok(FILTRO_PUBLICAR_RAIDS, nombre, lista):
         return
@@ -289,8 +305,11 @@ async def procesar_un_raid_publicar(canales, item, lista, ahora):
             continue
 
         clave = f"{nombre}|{dt.strftime('%Y-%m-%d')}|{ventana}"
-        if clave in MEMORIA_PUBLICAR_RAIDS:
-            continue
+        if all(
+            (clave, c.id) in MEMORIA_PUBLICAR_RAIDS or registro_anuncios.enviado("diario", clave, c.id)
+            for c in canales
+        ):
+            return
 
         ruta = buscar_tema(nombre, sufijo)
         if not ruta:
@@ -298,16 +317,25 @@ async def procesar_un_raid_publicar(canales, item, lista, ahora):
             continue
 
         img = Image.open(ruta).convert("RGBA")
+        errores = []
         try:
             estampar_hora(img, impresa.strftime("%H:%M"))
             for canal in canales:
                 clave_canal = (clave, canal.id)
-                if clave_canal not in MEMORIA_PUBLICAR_RAIDS:
-                    await enviar_imagen_canales([canal], img, f"{nombre}.png")
+                if clave_canal not in MEMORIA_PUBLICAR_RAIDS and not registro_anuncios.enviado("diario", clave, canal.id):
+                    try:
+                        await enviar_imagen_canales([canal], img, f"{nombre}.png")
+                    except (discord.HTTPException, OSError) as error:
+                        logger.exception("No se pudo publicar %s en el canal %s.", nombre, canal.id)
+                        errores.append(error)
+                        continue
                     MEMORIA_PUBLICAR_RAIDS.add(clave_canal)
+                    registro_anuncios.registrar("diario", clave, canal.id)
         finally:
             img.close()
 
+        if errores:
+            raise errores[0]
         MEMORIA_PUBLICAR_RAIDS.add(clave)
         logger.info("[PUBLICAR_RAIDS] %s publicado en %d canales (%s)", nombre, len(canales), ventana)
         break
@@ -317,6 +345,7 @@ async def servicio_publicar_raids(bot_instance, ruta_json):
     logger.info("PUBLICAR_RAIDS iniciado. Tema: %s", TEMA_ACTIVO)
     while not bot_instance.is_closed():
         try:
+            await bot_instance.wait_until_ready()
             ahora = datetime.now(ZONA_ARGENTINA)
             reset_memorias(ahora)
             if os.path.exists(ruta_json):
@@ -343,12 +372,19 @@ async def servicio_publicar_raids(bot_instance, ruta_json):
         await asyncio.sleep(30)
 
 async def procesar_un_raid_publicar_antes(canales_enviar, canal_clan, item, lista, ahora, canales_secundarios=None):
+    async with registro_anuncios.lock:
+        await _procesar_un_raid_publicar_antes(
+            canales_enviar, canal_clan, item, lista, ahora, canales_secundarios,
+        )
+
+
+async def _procesar_un_raid_publicar_antes(canales_enviar, canal_clan, item, lista, ahora, canales_secundarios=None):
     nombre = identificar_nombre_real(item)
     if not nombre or not filtro_ok(FILTRO_PUBLICAR_RAIDS_ANTES, nombre, lista):
         return
 
     dt = obtener_datetime(item)
-    if not dt or dt.date() != ahora.date():
+    if not dt:
         return
 
     if nombre in {"valakas", "antharas", "fafureon", "asediosabado", "asediodomingo"}:
@@ -365,9 +401,7 @@ async def procesar_un_raid_publicar_antes(canales_enviar, canal_clan, item, list
         if not (objetivo <= ahora < objetivo + timedelta(minutes=5)):
             continue
 
-        clave = f"{nombre}|{dt.strftime('%Y-%m-%d')}|{sufijo}"
-        if clave in MEMORIA_PUBLICAR_RAIDS_ANTES:
-            continue
+        clave = f"{nombre}|{dt.isoformat()}|{sufijo}"
 
         ruta = buscar_antes(nombre, sufijo)
         if not ruta:
@@ -375,21 +409,36 @@ async def procesar_un_raid_publicar_antes(canales_enviar, canal_clan, item, list
             continue
 
         canales = [canales_enviar] if canales_enviar else []
-        if nombre in RAIDS_DOBLE_CANAL_ANTES and canal_clan and canal_clan not in canales:
+        if nombre in RAIDS_DOBLE_CANAL_ANTES and canal_clan and canal_clan.id not in {c.id for c in canales}:
             canales.append(canal_clan)
 
         for canal_secundario in (canales_secundarios or []):
-            if canal_secundario and canal_secundario not in canales:
+            if canal_secundario and canal_secundario.id not in {c.id for c in canales}:
                 canales.append(canal_secundario)
 
         if not canales:
             return
 
+        if all(
+            (clave, c.id) in MEMORIA_PUBLICAR_RAIDS_ANTES or registro_anuncios.enviado("antes", clave, c.id)
+            for c in canales
+        ):
+            return
+
+        errores = []
         for canal in canales:
             clave_canal = (clave, canal.id)
-            if clave_canal not in MEMORIA_PUBLICAR_RAIDS_ANTES:
-                await enviar_archivo_canales([canal], ruta, f"{nombre}{sufijo}.png")
+            if clave_canal not in MEMORIA_PUBLICAR_RAIDS_ANTES and not registro_anuncios.enviado("antes", clave, canal.id):
+                try:
+                    await enviar_archivo_canales([canal], ruta, f"{nombre}{sufijo}.png")
+                except (discord.HTTPException, OSError) as error:
+                    logger.exception("No se pudo publicar ANTES de %s en el canal %s.", nombre, canal.id)
+                    errores.append(error)
+                    continue
                 MEMORIA_PUBLICAR_RAIDS_ANTES.add(clave_canal)
+                registro_anuncios.registrar("antes", clave, canal.id)
+        if errores:
+            raise errores[0]
         MEMORIA_PUBLICAR_RAIDS_ANTES.add(clave)
         logger.info("[PUBLICAR_RAIDS_ANTES] %s publicado en %d canal(es)", nombre, len(canales))
         break
@@ -399,6 +448,7 @@ async def servicio_publicar_raids_antes(bot_instance, ruta_json):
     logger.info("PUBLICAR_RAIDS_ANTES iniciado.")
     while not bot_instance.is_closed():
         try:
+            await bot_instance.wait_until_ready()
             ahora = datetime.now(ZONA_ARGENTINA)
             reset_memorias(ahora)
             if os.path.exists(ruta_json):
@@ -437,5 +487,14 @@ async def iniciar_monitoreo_permanente_raids(bot_instance, ruta_json="jefes_acti
         
     _MONITOREO_RAIDS_INICIADO = True
     logger.info("Iniciando PUBLICAR_RAIDS y PUBLICAR_RAIDS_ANTES por única vez.")
-    asyncio.create_task(servicio_publicar_raids(bot_instance, ruta_json))
-    asyncio.create_task(servicio_publicar_raids_antes(bot_instance, ruta_json))
+    tareas = [
+        asyncio.create_task(servicio_publicar_raids(bot_instance, ruta_json)),
+        asyncio.create_task(servicio_publicar_raids_antes(bot_instance, ruta_json)),
+    ]
+    try:
+        await asyncio.gather(*tareas)
+    finally:
+        for tarea in tareas:
+            tarea.cancel()
+        await asyncio.gather(*tareas, return_exceptions=True)
+        _MONITOREO_RAIDS_INICIADO = False

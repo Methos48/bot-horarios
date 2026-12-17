@@ -212,8 +212,8 @@ def procesar_y_ordenar_texto(contenido_texto):
                 dt = datetime.strptime(tiempo_str_completo, "%d/%m/%Y %H:%M").replace(tzinfo=ZONA_ARGENTINA)
                 tiempo_str_visual = dt.strftime("%d/%m/%Y %H:%M")
             except ValueError:
-                dt = datetime.max.replace(tzinfo=ZONA_ARGENTINA)
-                tiempo_str_visual = tiempo_str_completo
+                logger.warning("Fecha/hora invalida en la linea %d: %s", numero_linea, linea)
+                continue
 
             estado_jefe = "MUERTO"
 
@@ -238,7 +238,9 @@ def procesar_y_ordenar_texto(contenido_texto):
             "nombre": reg["nombre"],
             "nivel": reg["nivel"],
             "estado": reg["estado"],
-            "tiempo_str": reg["tiempo_str"]
+            "tiempo_str": reg["tiempo_str"],
+            "datetime": None if reg["es_vivo"] else reg["datetime"],
+            "es_vivo": reg["es_vivo"],
         })
 
     logger.info(f"Entrada analizada y salida formateada con éxito: {len(tabla_limpia)} registros.")

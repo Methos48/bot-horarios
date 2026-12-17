@@ -22,6 +22,7 @@ import salida_raid
 import salida_low
 import salida_raid_salio  # <-- 1. Importado el servicio de Raids Salió
 import salida_bot
+from persistencia import guardar_json_atomico, ruta_datos
 
 # Configuración de logs limpia
 logging.basicConfig(
@@ -39,11 +40,12 @@ ZONA_ARGENTINA = ZoneInfo(getattr(config, "TZ", "America/Argentina/Buenos_Aires"
 HORA_OFFSET_WEB = 1
 
 # --- ARCHIVO DE PERSISTENCIA JSON ---
-ARCHIVO_JSON = "jefes_activos.json"
+ARCHIVO_JSON = str(ruta_datos("jefes_activos.json"))
 
 # --- BLOQUEO ASÍNCRONO PARA EL JSON ---
 json_lock = asyncio.Lock()  # <-- 2. Bloqueo para lectura/escritura segura de archivos JSON
-monitor_salida_bot_task = None
+salida_raid.json_lock = json_lock
+MANUAL_LOCK = asyncio.Lock()
 
 # --- CONTROL DE SALIDA MA ---
 # Se reinicia junto con main.py. La primera entrada manual que contenga
@@ -78,7 +80,7 @@ MEMORIA_HORARIO = []
 # --- LISTA OFICIAL DE JEFES ÉPICOS (Los de la imagen) ---
 JEFES_EPICOS_IMAGEN = {
     "antharas", "fafureon", "freya", "frintezza", 
-    "valakas", "baium", "zaken", "core", "orfen", "queen ant"
+    "valakas", "baium", "zaken", "core", "orfen", "queen ant", "zariche"
 }
 
 # --- DICCIONARIO DE NIVELES EXACTOS PARA ENTRADAS MANUALES ---
@@ -222,11 +224,11 @@ def guardar_memoria_a_json_completa():
             "raid_60_plus": [item_a_serializable(i) for i in MEMORIA_JEFES.get("raid_60_plus", [])],
             "raid_60_menos": [item_a_serializable(i) for i in MEMORIA_JEFES.get("raid_60_menos", [])]
         }
-        with open(ARCHIVO_JSON, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=4)
+        guardar_json_atomico(ARCHIVO_JSON, data)
         logger.info(f"💾 Archivo '{ARCHIVO_JSON}' guardado con las 3 tablas limpias.")
     except Exception as e:
-        logger.error(f"Error al guardar memoria en JSON: {e}")
+        logger.exception("Error al guardar memoria en JSON: %s", e)
+        raise
 
 def aplicar_offset_web(lista_jefes, offset_horas):
     if offset_horas == 0 or not lista_jefes:
@@ -309,7 +311,54 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.guilds = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+class BotHorarios(commands.Bot):
+    async def setup_hook(self):
+        """Inicia los monitores una vez, no en cada reconexion de Discord."""
+        if getattr(self, "monitores", None):
+            return
+        self.monitores = {}
+        try:
+            synced = await self.tree.sync()
+            logger.info("Se sincronizaron %d comandos de barra.", len(synced))
+        except Exception:
+            logger.exception("No se pudieron sincronizar los comandos de barra.")
+        auto_monitor_web.start()
+        auto_monitor_epic.start()
+        servicios = {
+            "raids": lambda: salida_raid.iniciar_monitoreo_permanente_raids(self, ARCHIVO_JSON),
+            "salio": lambda: salida_raid_salio.iniciar_monitoreo_permanente_salio(self, ARCHIVO_JSON, json_lock),
+            "salida_bot": lambda: salida_bot.iniciar_monitoreo_salida_bot(self, ARCHIVO_JSON, json_lock),
+        }
+        for nombre, servicio in servicios.items():
+            self.monitores[nombre] = asyncio.create_task(
+                self._supervisar(nombre, servicio), name=f"monitor_{nombre}",
+            )
+
+    async def _supervisar(self, nombre, servicio):
+        while not self.is_closed():
+            try:
+                await servicio()
+                if self.is_closed():
+                    return
+                logger.error("El monitor %s termino inesperadamente; se reiniciara.", nombre)
+            except Exception:
+                logger.exception("El monitor %s fallo; se reiniciara.", nombre)
+            await asyncio.sleep(5)
+
+    async def close(self):
+        tareas = list(getattr(self, "monitores", {}).values())
+        for monitor in (auto_monitor_web, auto_monitor_epic):
+            tarea = monitor.get_task()
+            if tarea is not None:
+                tareas.append(tarea)
+            monitor.cancel()
+        for tarea in tareas:
+            tarea.cancel()
+        await asyncio.gather(*tareas, return_exceptions=True)
+        await super().close()
+
+
+bot = BotHorarios(command_prefix="!", intents=intents)
 
 # ==============================================================================
 # 🎮 ACTIVACIÓN DEL MÓDULO DE COMANDOS (COMANDOS_BOT)
@@ -349,6 +398,7 @@ async def _actualizar_salida_ronda(bot_instance):
     logger.info("🚀 [Web/Manual] Actualizando salida_ronda...")
     try:
         mapa_vivos_web = {}
+        muertos_web = set()
         for item_epic in MEMORIA_JEFES.get("vivo_o_muerto", []):
             nombre_epic = str(item_epic.get("nombre", "")).strip().lower()
             tiempo_epic = str(item_epic.get("tiempo_str", "")).lower()
@@ -357,9 +407,12 @@ async def _actualizar_salida_ronda(bot_instance):
             es_vivo = "alive" in tiempo_epic or "vivo" in tiempo_epic or estado_epic in ["vivo", "alive"] or item_epic.get("es_vivo", False)
             if es_vivo:
                 mapa_vivos_web[nombre_epic] = True
+            elif estado_epic in {"muerto", "dead"}:
+                muertos_web.add(nombre_epic)
 
         r60_plus_original = MEMORIA_JEFES.get("raid_60_plus", [])
         r60_plus_actualizada = []
+        memoria_actualizada = []
 
         for item_raid in r60_plus_original:
             item_copia = item_raid.copy()
@@ -369,6 +422,9 @@ async def _actualizar_salida_ronda(bot_instance):
 
             if es_epico_imagen:
                 if nombre_raid in mapa_vivos_web:
+                    original = item_raid.copy()
+                    original["fue_vivo"] = True
+                    memoria_actualizada.append(original)
                     item_copia["tiempo_str"] = "VIVO"
                     item_copia["estado"] = "VIVO"
                     item_copia["es_vivo"] = True
@@ -377,18 +433,21 @@ async def _actualizar_salida_ronda(bot_instance):
                     r60_plus_actualizada.append(item_copia)
                 else:
                     fue_vivo_antes = item_copia.get("fue_vivo", False)
-                    if fue_vivo_antes:
+                    if fue_vivo_antes and nombre_raid in muertos_web:
                         logger.info(f"💀 El jefe épico '{nombre_raid}' fue abatido y la web lo retiró. Eliminando de la ronda.")
                         continue
                     else:
                         r60_plus_actualizada.append(item_copia)
+                        memoria_actualizada.append(item_raid)
             else:
                 r60_plus_actualizada.append(item_copia)
+                memoria_actualizada.append(item_raid)
 
-        MEMORIA_JEFES["raid_60_plus"] = limpiar_duplicados_por_nombre(r60_plus_actualizada)
-        guardar_memoria_a_json_completa()
+        async with json_lock:
+            MEMORIA_JEFES["raid_60_plus"] = limpiar_duplicados_por_nombre(memoria_actualizada)
+            guardar_memoria_a_json_completa()
 
-        datos_ronda = ordenar_y_priorizar(MEMORIA_JEFES["raid_60_plus"])
+        datos_ronda = ordenar_y_priorizar(r60_plus_actualizada)
 
         await salida_ronda.ejecutar(bot_instance, datos_ronda)
         logger.info("✅ salida_ronda ejecutada con éxito.")
@@ -437,6 +496,8 @@ def _fecha_hora_horario(item):
     """Obtiene la fecha/hora utilizable para ordenar y saber si ya pasó."""
     dt = item.get("datetime")
     if isinstance(dt, datetime):
+        if dt.year in (1, 9999):
+            return None
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=ZONA_ARGENTINA)
         return dt.astimezone(ZONA_ARGENTINA)
@@ -606,6 +667,11 @@ def _actualizar_memoria_horario(registros_ingresados):
 
 
 async def disparar_salidas_manuales(bot_instance, registros_ingresados):
+    async with MANUAL_LOCK:
+        await _disparar_salidas_manuales(bot_instance, registros_ingresados)
+
+
+async def _disparar_salidas_manuales(bot_instance, registros_ingresados):
     global MA_INICIALIZADA, MA_FECHAS_CONOCIDAS
 
     logger.info("🚀 [Manual] Procesando salidas exclusivas para entradas manuales...")
@@ -653,53 +719,16 @@ async def disparar_salidas_manuales(bot_instance, registros_ingresados):
 
 @bot.event
 async def on_ready():
-    global monitor_salida_bot_task
     logger.info(f"¡Bot conectado como {bot.user}!")
-
-    # Sincronización global automática de los comandos de barra
-    try:
-        synced = await bot.tree.sync()
-        logger.info(f"✨ ¡Se sincronizaron {len(synced)} comandos de barra globales con éxito!")
-    except Exception as e:
-        logger.error(f"❌ Error al sincronizar los comandos de barra: {e}")
-
-    # Monitoreo de la página: normales cada 30 s y especiales cada 5 s.
-    if not auto_monitor_web.is_running():
-        auto_monitor_web.start()
-    if not auto_monitor_epic.is_running():
-        auto_monitor_epic.start()
-
-    bot.loop.create_task(
-        salida_raid.iniciar_monitoreo_permanente_raids(
-            bot,
-            ruta_json=ARCHIVO_JSON,
-            intervalo_segundos=30,
-        )
-    )
-    logger.info("🚀 PUBLICAR_RAIDS/PUBLICAR_RAIDS_ANTES configurados a 30 segundos.")
-
-    bot.loop.create_task(
-        salida_raid_salio.iniciar_monitoreo_permanente_salio(
-            bot,
-            ruta_json=ARCHIVO_JSON,
-            json_lock=json_lock,
-        )
-    )
-    logger.info("🟢 PUBLICAR_RAIDS_SALIO configurado a 5 segundos.")
-
-    if monitor_salida_bot_task is None or monitor_salida_bot_task.done():
-        monitor_salida_bot_task = bot.loop.create_task(
-            salida_bot.iniciar_monitoreo_salida_bot(bot, ARCHIVO_JSON, json_lock)
-        )
-        logger.info("🟢 SALIDA_BOT configurado para el canal de raids épicos.")
 
 
 @tasks.loop(seconds=30)
 async def auto_monitor_web():
-    """Monitorea exclusivamente los raids normales 60+ y 60-."""
+    """Monitorea los raids normales 60+ y 60- sin bloquear la conexion de Discord."""
     global SALIDAS_WEB_INICIALES_ENVIADAS, WEB_INICIAL_VALIDA
     try:
-        t1_crudo, t2_crudo = entrada_pagina.obtener_datos_web()
+        await bot.wait_until_ready()
+        t1_crudo, t2_crudo = await asyncio.to_thread(entrada_pagina.obtener_datos_web)
         t1 = aplicar_offset_web(t1_crudo, HORA_OFFSET_WEB)
         t2 = aplicar_offset_web(t2_crudo, HORA_OFFSET_WEB)
 
@@ -783,16 +812,20 @@ async def before_auto_monitor():
 
 @tasks.loop(seconds=5)
 async def auto_monitor_epic():
-    """Monitorea exclusivamente los estados de los Epic Bosses cada 5 segundos."""
+    """Monitorea los Epic Bosses cada 5 segundos sin bloquear la conexion de Discord."""
     primera_lectura = not PRIMERA_LECTURA_EPICA.is_set()
     try:
-        t_epic_crudo = entrada_pagina.obtener_datos_especiales_web()
+        await bot.wait_until_ready()
+        t_epic_crudo = await asyncio.to_thread(entrada_pagina.obtener_datos_especiales_web)
         t_epic = limpiar_duplicados_por_nombre(t_epic_crudo)
 
         if not t_epic:
             return
 
         vieja_vivo_muerto = MEMORIA_JEFES.get("vivo_o_muerto", [])
+        por_nombre = {str(i.get("nombre", "")).strip().lower(): i for i in vieja_vivo_muerto}
+        por_nombre.update({str(i.get("nombre", "")).strip().lower(): i for i in t_epic})
+        t_epic = list(por_nombre.values())
         if not listas_han_cambiado(vieja_vivo_muerto, t_epic):
             return
 
@@ -833,10 +866,11 @@ async def on_message(message):
             elif message.content:
                 logger.info("📥 Procesando texto con entrada_texto...")
                 nuevos_registros = entrada_texto.procesar_y_ordenar_texto(message.content)
-                try:
-                    await message.delete()
-                except Exception:
-                    pass
+                if nuevos_registros:
+                    try:
+                        await message.delete()
+                    except discord.HTTPException as e:
+                        logger.warning("No se pudo eliminar el mensaje de entrada: %s", e)
 
             if nuevos_registros:
                 nuevos_registros = asignar_nivel_manual(nuevos_registros)

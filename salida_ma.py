@@ -94,6 +94,10 @@ async def ejecutar(bot_instance, datos_horario):
                     except ValueError:
                         pass
 
+            if not isinstance(dt_obj, datetime) or dt_obj.year in (1, 9999):
+                dt_obj = None
+                registro.pop("datetime", None)
+
             if dt_obj:
                 if dt_obj.tzinfo is None:
                     dt_obj = dt_obj.replace(tzinfo=ZONA_ARGENTINA)
