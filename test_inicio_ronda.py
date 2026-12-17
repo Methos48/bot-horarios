@@ -1,8 +1,10 @@
 import asyncio
 import threading
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 from datetime import datetime
+from pathlib import Path
 
 import config
 
@@ -146,6 +148,9 @@ class InicioRondaTest(unittest.IsolatedAsyncioTestCase):
 
 class CicloVidaTest(unittest.IsolatedAsyncioTestCase):
     async def test_reconexiones_no_acumulan_monitores_y_cierre_los_cancela(self):
+        temporal = tempfile.TemporaryDirectory()
+        self.addCleanup(temporal.cleanup)
+        ruta_json = Path(temporal.name) / "jefes_activos.json"
         bot = main.BotHorarios(command_prefix="!", intents=main.intents)
         iniciados = asyncio.Event()
         cuenta = 0
@@ -158,6 +163,8 @@ class CicloVidaTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         with patch.object(main, "bot", bot), \
+             patch.object(main, "ARCHIVO_JSON", str(ruta_json)), \
+             patch.object(main, "verificar_canal_carga", new_callable=AsyncMock), \
              patch.object(bot.tree, "sync", new_callable=AsyncMock, return_value=[]), \
              patch.object(main.auto_monitor_web, "start") as web, \
              patch.object(main.auto_monitor_epic, "start") as epic, \
@@ -167,6 +174,7 @@ class CicloVidaTest(unittest.IsolatedAsyncioTestCase):
              patch.object(main.commands.Bot, "close", new_callable=AsyncMock):
             try:
                 await bot.setup_hook()
+                self.assertTrue(ruta_json.exists())
                 await iniciados.wait()
                 originales = dict(bot.monitores)
                 await bot.setup_hook()

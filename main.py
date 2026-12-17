@@ -317,6 +317,8 @@ class BotHorarios(commands.Bot):
         if getattr(self, "monitores", None):
             return
         self.monitores = {}
+        if not os.path.exists(ARCHIVO_JSON):
+            guardar_memoria_a_json_completa()
         try:
             synced = await self.tree.sync()
             logger.info("Se sincronizaron %d comandos de barra.", len(synced))
@@ -717,9 +719,41 @@ async def _disparar_salidas_manuales(bot_instance, registros_ingresados):
     except Exception as e:
         logger.error(f"Error al disparar salidas manuales: {e}")
 
+async def verificar_canal_carga(bot_instance):
+    canal_id = config.CARGAR_HORARIO_CHANNEL_ID
+    if not canal_id:
+        logger.error("CARGAR_HORARIO no contiene un ID de canal valido en este despliegue.")
+        return
+    destino = bot_instance.get_channel(canal_id)
+    if destino is None:
+        try:
+            destino = await bot_instance.fetch_channel(canal_id)
+        except discord.HTTPException:
+            logger.exception("No se puede acceder al canal CARGAR_HORARIO %s.", canal_id)
+            return
+    if not isinstance(destino, (discord.TextChannel, discord.Thread)):
+        logger.error("CARGAR_HORARIO %s no es un canal de texto ni un hilo.", canal_id)
+        return
+    miembro = destino.guild.me
+    if miembro is None:
+        logger.error("No se encuentra al bot en el servidor del canal CARGAR_HORARIO %s.", canal_id)
+        return
+    permisos = destino.permissions_for(miembro)
+    logger.info(
+        "Canal de carga %s: ver_canal=%s, leer_historial=%s, borrar_mensajes=%s, message_content=%s.",
+        canal_id, permisos.view_channel, permisos.read_message_history,
+        permisos.manage_messages, bot_instance.intents.message_content,
+    )
+    if not permisos.view_channel:
+        logger.error("El bot no tiene permiso Ver canal en CARGAR_HORARIO %s.", canal_id)
+    if not permisos.manage_messages:
+        logger.warning("El bot no tiene permiso Gestionar mensajes para borrar el texto en %s.", canal_id)
+
+
 @bot.event
 async def on_ready():
     logger.info(f"¡Bot conectado como {bot.user}!")
+    await verificar_canal_carga(bot)
 
 
 @tasks.loop(seconds=30)
@@ -871,6 +905,14 @@ async def on_message(message):
                         await message.delete()
                     except discord.HTTPException as e:
                         logger.warning("No se pudo eliminar el mensaje de entrada: %s", e)
+                else:
+                    logger.warning("El texto recibido en CARGAR_HORARIO no contiene horarios validos.")
+            else:
+                logger.warning(
+                    "Mensaje recibido en CARGAR_HORARIO %s sin texto ni adjuntos. "
+                    "Comprobar Message Content Intent en Discord Developer Portal.",
+                    message.channel.id,
+                )
 
             if nuevos_registros:
                 nuevos_registros = asignar_nivel_manual(nuevos_registros)
